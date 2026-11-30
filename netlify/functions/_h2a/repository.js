@@ -1071,6 +1071,12 @@ export function createH2ARepository(supabase) {
       }
       return Object.fromEntries([...found].filter(([email]) => !conflicting.has(email)))
     },
+    // One HubSpot record's link, read fresh (contact or organization), or null.
+    async getMapping(companyId, kind, portalId, hubspotId) {
+      const table = kind === 'contact' ? 'h2a_contact_mappings' : kind === 'organization' ? 'h2a_organization_mappings' : null
+      if (!table) throw new TypeError('Unsupported mapping kind')
+      return checked(await scoped(supabase, table, companyId).eq('portal_id', portalId).eq('hubspot_id', hubspotId).maybeSingle()) ?? null
+    },
     async getMappings(companyId) {
       const [contacts, organizations, options] = await Promise.all([
         readAll(supabase, 'h2a_contact_mappings', companyId),
@@ -1131,6 +1137,14 @@ export function createH2ARepository(supabase) {
         processed_count: checkpoint?.processedCount ?? 0,
         completed: checkpoint?.completed === true, updated_at: new Date().toISOString() },
       { onConflict: 'company_id,run_id,object_type' }).select('*').single())
+    },
+    // When a live run last read this type to the end with nothing held back (supabase/h2a-cursor-checked-through.sql).
+    // A type with no cursor yet has nothing to update.
+    async saveCheckedThrough(companyId, objectType, at) {
+      if (typeof companyId !== 'string' || !companyId.trim()) throw new TypeError('Company ID is required')
+      if (!Number.isFinite(Date.parse(at))) throw new TypeError('A checked-through time is required')
+      return checked(await supabase.from('h2a_cursors').update({ checked_through: new Date(at).toISOString() })
+        .eq('company_id', companyId).eq('object_type', objectType).select('id'))
     },
     async saveCursor(companyId, objectType, checkpoint) {
       return checked(await supabase.from('h2a_cursors').upsert({ company_id: companyId, object_type: objectType,
@@ -1276,6 +1290,45 @@ export function createH2ARepository(supabase) {
         dispatch_owner_token: null, dispatch_lease_expires_at: null, worker_failed: false, last_dispatch_error_code: null,
         updated_at: now })), { onConflict: 'company_id,conflict_id' }).select('id'))
       return { queued: refused.length }
+    },
+    // Skips the activity_target / activity_delivery conflicts of activities whose contact or organization
+    // conflict was just skipped, unless another contact or organization still holds the same activity open.
+    async skipActivitiesHeldBySkippedConflicts(companyId, conflictIds) {
+      if (typeof companyId !== 'string' || !companyId.trim()) throw new TypeError('Company ID is required')
+      const ids = (Array.isArray(conflictIds) ? conflictIds : []).filter(id => typeof id === 'string' && id)
+      if (!ids.length) return 0
+      const skipped = []
+      for (let start = 0; start < ids.length; start += 200) {
+        skipped.push(...(checked(await supabase.from('h2a_conflicts').select('id, portal_id, activity_object_type, activity_id')
+          .eq('company_id', companyId).in('id', ids.slice(start, start + 200)).eq('status', 'skipped')
+          .not('activity_id', 'is', null)) ?? []))
+      }
+      const activities = new Map()
+      for (const row of skipped) {
+        if (row.activity_object_type && row.activity_id) {
+          activities.set(JSON.stringify([row.portal_id, row.activity_object_type, row.activity_id]), row)
+        }
+      }
+      const now = new Date().toISOString()
+      let count = 0
+      for (const row of activities.values()) {
+        const stillHeld = checked(await supabase.from('h2a_conflicts').select('id').eq('company_id', companyId)
+          .eq('portal_id', row.portal_id).eq('activity_object_type', row.activity_object_type).eq('activity_id', row.activity_id)
+          .in('object_type', ['contacts', 'companies']).in('status', ['open', 'resolving']).limit(1)) ?? []
+        if (stillHeld.length) continue
+        const closed = checked(await supabase.from('h2a_conflicts')
+          .update({ status: 'skipped', resolution_action: 'skip', resolved_at: now, updated_at: now })
+          .eq('company_id', companyId).eq('portal_id', row.portal_id).eq('object_type', row.activity_object_type)
+          .eq('source_id', row.activity_id).in('conflict_type', ['activity_target', 'activity_delivery']).eq('status', 'open')
+          .select('id')) ?? []
+        if (closed.length) {
+          checked(await supabase.from('h2a_conflict_events').insert(closed.map(item => ({ company_id: companyId, conflict_id: item.id,
+            event_type: 'skipped', resolution_action: 'skip',
+            sanitized_details: { skippedBy: 'held_for_skipped_record', conflictId: row.id }, created_at: now }))))
+        }
+        count += closed.length
+      }
+      return count
     },
     async resolveActivityConflicts(companyId, { portalId, objectType, activityId, runId = null } = {}) {
       if (typeof companyId !== 'string' || !companyId.trim()) throw new TypeError('Company ID is required')

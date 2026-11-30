@@ -187,8 +187,22 @@ function captureCreateReadiness(deps, ctx, { objectType, sourceId, organization 
     portalId: ctx.portalId, organizationMappings: ctx.mappings?.organizations })
 }
 
+// A record with no link in the run's copy is looked up once more on its own before it is judged: a reviewer may
+// have linked it seconds ago (often the very resolution that started this run), inside the 30-second re-read window.
+// Without this, the run re-opens a just-linked record as a new review. A failed read keeps the copy in hand.
+async function refreshOneMapping(deps, ctx, kind, sourceId) {
+  if (ctx.mode === 'dry_run' || typeof deps.repository.getMapping !== 'function') return
+  const list = kind === 'contact' ? ctx.mappings.contacts : ctx.mappings.organizations
+  if (mappingFor(list, ctx.portalId, sourceId)) return
+  try {
+    const fresh = await deps.repository.getMapping(ctx.companyId, kind, ctx.portalId, sourceId)
+    if (fresh && !mappingFor(list, ctx.portalId, sourceId)) list.push(fresh)
+  } catch { /* judged against the run's copy, as before */ }
+}
+
 async function resolveOrganization(deps, ctx, source) {
   const sourceId = idOf(source)
+  await refreshOneMapping(deps, ctx, 'organization', sourceId)
   const { companyId, portalId, mappings, indexes, runId } = ctx
   // A company HubSpot merged from a mapped record is read under that record's mapping for the rest of this run.
   mappings.organizations = await followLiveOrganizationMerge(mappings.organizations, source, portalId,
@@ -235,6 +249,7 @@ async function resolveOrganization(deps, ctx, source) {
 
 async function resolveContact(deps, ctx, source, organization, associatedCompanyIds = [], organizationChoice = null, availableCompanies = []) {
   const sourceId = idOf(source)
+  await refreshOneMapping(deps, ctx, 'contact', sourceId)
   const { companyId, portalId, mappings, indexes, runId } = ctx
   const evaluation = evaluateContactReview({ source, candidates: indexes.contacts, portalId,
     mappings: mappings.contacts, optionMappings: mappings.options,
@@ -711,6 +726,13 @@ export async function runCompanySync(deps, input = {}) {
           if (pageNo === 999) throw new Error('HubSpot page limit exceeded')
         }
         if (continuation) break
+        // Read to the end with nothing held back: every activity of this type before upperBound is in Albi or held
+        // behind a conflict. The cursor stays at the last activity (an idle type would otherwise look days behind);
+        // this records when the type was last checked. Best effort, so it never fails the run.
+        if (liveRun && !blocked && typeof repo.saveCheckedThrough === 'function') {
+          try { await repo.saveCheckedThrough(companyId, objectType, upperBound) }
+          catch (error) { logCleanupFailure(deps, 'checked_through', error) }
+        }
         if (window && blocked) blockedSeeds.add(window.id)
         if (window?.isLastDay && !blockedSeeds.has(window.id)) await repo.saveBackfillWindow(companyId, window.id, { status: 'completed', run_id: run.id })
         if (blocked) status = 'partially_failed'

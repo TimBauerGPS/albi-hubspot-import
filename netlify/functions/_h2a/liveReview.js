@@ -159,7 +159,8 @@ export function createLiveCloseCapabilities(repository) {
   const bind = name => typeof repository?.[name] === 'function' ? repository[name].bind(repository) : undefined
   return Object.freeze({ closeLiveReview: bind('closeLiveReview'), getConflictResume: bind('getConflictResume'),
     claimConflictResume: bind('claimConflictResume'), finishConflictResume: bind('finishConflictResume'),
-    getReview: bind('getReview'), listMergedAwayLiveReviews: bind('listMergedAwayLiveReviews') })
+    getReview: bind('getReview'), listMergedAwayLiveReviews: bind('listMergedAwayLiveReviews'),
+    skipActivitiesHeldBySkippedConflicts: bind('skipActivitiesHeldBySkippedConflicts') })
 }
 
 // Which close a completed reviewer resolution on a live row stands for.
@@ -181,7 +182,16 @@ async function closeOne(deps, { companyId, reviewId, actorId, outcome, resolutio
   } catch {
     deliveries = result.resumeIds.map(resumeId => ({ resumeId, accepted: false, pending: true }))
   }
-  return { closedConflictIds: result.closedConflictIds, resumeIds: result.resumeIds, replayed: result.replayed === true,
+  // A skipped contact or organization never sends the activities held for it (the sync already treats
+  // them as skipped), so their held activity conflicts close as skipped too instead of waiting forever.
+  // Best effort: a failure leaves them open, never undoes the close, and the next skip or replay retries.
+  let heldActivitiesSkipped = 0
+  if (['skipped', 'source_missing'].includes(outcome) && result.closedConflictIds.length &&
+    typeof deps.repository.skipActivitiesHeldBySkippedConflicts === 'function') {
+    try { heldActivitiesSkipped = await deps.repository.skipActivitiesHeldBySkippedConflicts(companyId, result.closedConflictIds) || 0 }
+    catch { heldActivitiesSkipped = 0 }
+  }
+  return { closedConflictIds: result.closedConflictIds, resumeIds: result.resumeIds, replayed: result.replayed === true, heldActivitiesSkipped,
     lateClosedConflictIds: Array.isArray(result.lateClosedConflictIds) ? result.lateClosedConflictIds : [],
     dispatched: deliveries.filter(item => item.accepted).length, pending: deliveries.filter(item => item.pending).length }
 }

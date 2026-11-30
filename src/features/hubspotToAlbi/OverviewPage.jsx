@@ -4,6 +4,8 @@ import { getH2AOverview, retryH2ARefusedActivities, runH2ASync } from '../../lib
 import { mergeOverviewRefresh, overviewPollingPauseNotice, presentRunTotals } from './operations.js'
 import { presentReviewBreakdown } from './reviewBreakdown.js'
 
+const ACTIVITY_TYPE_LABELS = { meetings: 'meetings', calls: 'calls', emails: 'emails', communications: 'texts', notes: 'notes' }
+
 const ACTIVE_STATUSES = new Set(['queued', 'running', 'paused'])
 const MAX_ACTIVE_POLLS = 12
 const POLL_DELAY_MS = 5000
@@ -397,7 +399,8 @@ export default function OverviewPage() {
         <dl className="grid gap-px overflow-hidden rounded-xl border border-gray-200 bg-gray-200 sm:grid-cols-2 lg:grid-cols-4">
           {(syncLive ? [
             ['Activities synced through', summary.syncedThrough ? dateOnly(summary.syncedThrough) : 'Not yet',
-              behind ? 'Behind: the nightly sync catches up on its own' : 'HubSpot activities up to this date are in Albi or waiting below', behind],
+              behind ? `Behind${summary.syncedThroughType ? ` on ${ACTIVITY_TYPE_LABELS[summary.syncedThroughType] ?? summary.syncedThroughType}` : ''}: the nightly sync catches up on its own`
+                : 'HubSpot activities up to this date are in Albi or waiting below', behind],
             ['Last nightly sync', summary.lastNightlyRun ? dateTime(summary.lastNightlyRun.finished_at || summary.lastNightlyRun.started_at || summary.lastNightlyRun.created_at) : 'Not yet',
               summary.lastNightlyRun ? runStatusLabel(summary.lastNightlyRun) : 'Runs every night after 2 AM Pacific'],
             ['To resolve', summary.unresolvedConflictCount ?? 0,

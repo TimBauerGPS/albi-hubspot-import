@@ -166,6 +166,13 @@ export function aggregateSafeReviewBreakdowns(rows) {
   return byRun
 }
 
+const ACTIVITY_TYPES = new Set(['meetings', 'calls', 'emails', 'communications', 'notes'])
+// Accepts the { at, objectType } shape and a bare timestamp.
+function syncedThroughAt(value) {
+  const at = typeof value === 'string' ? value : value?.at
+  return typeof at === 'string' && Number.isFinite(Date.parse(at)) ? new Date(at).toISOString() : null
+}
+
 export async function getOverview({ repository, companyId, cursor = null, limit = 25 }) {
   if (typeof companyId !== 'string' || !companyId.trim()) fail(400, 'A valid company is required.')
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail(400, 'Overview page size must be between 1 and 100.')
@@ -201,8 +208,9 @@ export async function getOverview({ repository, companyId, cursor = null, limit 
       unresolvedConflictCount: Number.isSafeInteger(unresolvedConflictCount) && unresolvedConflictCount >= 0
         ? unresolvedConflictCount : 0,
       waitingActivityCount: Number.isSafeInteger(waitingActivityCount) && waitingActivityCount >= 0 ? waitingActivityCount : 0,
-      // How far every HubSpot activity type has been read: the oldest per-type live cursor.
-      syncedThrough: typeof syncedThrough === 'string' && Number.isFinite(Date.parse(syncedThrough)) ? new Date(syncedThrough).toISOString() : null,
+      // How far every HubSpot activity type is synced, and which type sets that date (see getSyncedThrough).
+      syncedThrough: syncedThroughAt(syncedThrough),
+      syncedThroughType: syncedThroughAt(syncedThrough) && ACTIVITY_TYPES.has(syncedThrough?.objectType) ? syncedThrough.objectType : null,
       lastNightlyRun: sanitizeOverviewRun(lastNightlyRun),
       // Activities Albi refused outright, with its most common reasons (already redacted by the client).
       refusedActivityCount: Number.isSafeInteger(refused?.count) && refused.count >= 0 ? refused.count : 0,
@@ -273,11 +281,21 @@ export function createOverviewRepository(supabase) {
       if (result?.error) throw result.error
       return Number.isSafeInteger(result?.count) ? result.count : 0
     },
-    // The oldest live cursor across activity types: every activity before it has been read and delivered or held.
+    // How far every activity type is synced: per type, the later of its last delivered activity (cursor) and when a
+    // run last read it to the end with nothing held back (checked_through); the oldest type is the one returned.
+    // An idle type (no meetings this week) therefore counts as synced through last night's check, while a type held
+    // back by an activity that could not be sent keeps its older date and is named. Selects every column so this
+    // keeps working before supabase/h2a-cursor-checked-through.sql adds checked_through.
     async getSyncedThrough(companyId) {
-      const row = checked(await supabase.from('h2a_cursors').select('cursor_timestamp').eq('company_id', companyId)
-        .order('cursor_timestamp', { ascending: true }).limit(1).maybeSingle())
-      return row?.cursor_timestamp ?? null
+      const rows = checked(await supabase.from('h2a_cursors').select('*').eq('company_id', companyId)) ?? []
+      let oldest = null
+      for (const row of rows) {
+        const times = [row?.cursor_timestamp, row?.checked_through].map(value => Date.parse(value)).filter(Number.isFinite)
+        if (!times.length) continue
+        const at = Math.max(...times)
+        if (!oldest || at < oldest.ms) oldest = { ms: at, objectType: row.object_type }
+      }
+      return oldest ? { at: new Date(oldest.ms).toISOString(), objectType: oldest.objectType } : null
     },
     async getRefusedActivities(companyId) {
       const rows = checked(await supabase.from('h2a_conflicts').select('proposed_changes')

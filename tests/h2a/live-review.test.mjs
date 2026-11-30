@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createH2ARepository } from '../../netlify/functions/_h2a/repository.js'
-import { backfillLiveReviews, captureLiveReview, closeLiveReview } from '../../netlify/functions/_h2a/liveReview.js'
+import { backfillLiveReviews, captureLiveReview, closeLiveReview, createLiveCloseCapabilities } from '../../netlify/functions/_h2a/liveReview.js'
 import { dispatchConflictResumes } from '../../netlify/functions/_h2a/conflicts.js'
 import { liveCloseStore } from './live-close-fixture.mjs'
 
@@ -622,3 +622,108 @@ test('backfill heals an open conflict stranded on a closed row instead of skippi
   assert.deepEqual([healed.status, healed.resolution_action], ['resolved', 'create_new'])
   assert.equal(store.state.resumes.filter(resume => resume.conflict_id === 'c-4').length, 1)
 })
+
+test('skipping a contact also skips the activities held only for it', async () => {
+  const store = liveCloseStore({ reviewId: liveReviewId })
+  const skippedHeld = []
+  store.methods.skipActivitiesHeldBySkippedConflicts = async (companyId, conflictIds) => {
+    skippedHeld.push({ companyId, conflictIds })
+    return conflictIds.length
+  }
+  const result = await closeLiveReview({ repository: store.methods, dispatchResume: store.dispatchResume },
+    { companyId: 'company-1', reviewId: liveReviewId, actorId: closeActor, outcome: 'skipped', resolutionAction: 'skip' })
+  assert.deepEqual(skippedHeld, [{ companyId: 'company-1', conflictIds: ['c-1', 'c-2'] }])
+  assert.equal(result.heldActivitiesSkipped, 2)
+})
+
+test('resolving a contact does not skip its held activities (they resume instead)', async () => {
+  const store = liveCloseStore({ reviewId: liveReviewId })
+  let called = false
+  store.methods.skipActivitiesHeldBySkippedConflicts = async () => { called = true; return 0 }
+  await closeLiveReview({ repository: store.methods, dispatchResume: store.dispatchResume },
+    { companyId: 'company-1', reviewId: liveReviewId, actorId: closeActor, outcome: 'resolved', resolutionAction: 'link_existing' })
+  assert.equal(called, false)
+})
+
+test('a failed held-activity skip never undoes the close', async () => {
+  const store = liveCloseStore({ reviewId: liveReviewId })
+  store.methods.skipActivitiesHeldBySkippedConflicts = async () => { throw Error('storage unavailable') }
+  const result = await closeLiveReview({ repository: store.methods, dispatchResume: store.dispatchResume },
+    { companyId: 'company-1', reviewId: liveReviewId, actorId: closeActor, outcome: 'skipped', resolutionAction: 'skip' })
+  assert.equal(store.state.review.status, 'no_longer_in_scope')
+  assert.equal(result.heldActivitiesSkipped, 0)
+})
+
+test('createLiveCloseCapabilities exposes the held-activity skip', () => {
+  const repository = { skipActivitiesHeldBySkippedConflicts() { return this } }
+  const caps = createLiveCloseCapabilities(repository)
+  assert.equal(caps.skipActivitiesHeldBySkippedConflicts(), repository)
+})
+
+test('repository skips held activity conflicts only when nothing else holds the activity', async () => {
+  const conflicts = [
+    { id: 'k-1', company_id: 'company-1', portal_id: 'p', object_type: 'contacts', source_id: '42', conflict_type: 'identity',
+      status: 'skipped', activity_object_type: 'calls', activity_id: 'a-1' },
+    { id: 'k-2', company_id: 'company-1', portal_id: 'p', object_type: 'contacts', source_id: '43', conflict_type: 'identity',
+      status: 'skipped', activity_object_type: 'emails', activity_id: 'a-2' },
+    { id: 'k-3', company_id: 'company-1', portal_id: 'p', object_type: 'contacts', source_id: '44', conflict_type: 'identity',
+      status: 'open', activity_object_type: 'emails', activity_id: 'a-2' },
+    { id: 't-1', company_id: 'company-1', portal_id: 'p', object_type: 'calls', source_id: 'a-1', conflict_type: 'activity_target',
+      status: 'open', activity_object_type: null, activity_id: null },
+    { id: 't-2', company_id: 'company-1', portal_id: 'p', object_type: 'emails', source_id: 'a-2', conflict_type: 'activity_target',
+      status: 'open', activity_object_type: null, activity_id: null },
+  ]
+  const events = []
+  const supabase = fakeConflictSupabase(conflicts, events)
+  const repository = createH2ARepository(supabase)
+  const count = await repository.skipActivitiesHeldBySkippedConflicts('company-1', ['k-1', 'k-2'])
+  assert.equal(count, 1)
+  assert.equal(conflicts.find(row => row.id === 't-1').status, 'skipped')
+  assert.equal(conflicts.find(row => row.id === 't-1').resolution_action, 'skip')
+  assert.equal(conflicts.find(row => row.id === 't-2').status, 'open')
+  assert.deepEqual(events.map(event => [event.conflict_id, event.event_type]), [['t-1', 'skipped']])
+})
+
+test('repository getMapping reads one record link scoped to the company and portal', async () => {
+  const rows = [{ company_id: 'company-1', portal_id: 'p', hubspot_id: '10', albi_contact_id: '200' },
+    { company_id: 'company-2', portal_id: 'p', hubspot_id: '11', albi_contact_id: '201' }]
+  const tables = []
+  const supabase = fakeConflictSupabase(rows, [])
+  const from = supabase.from.bind(supabase)
+  supabase.from = table => { tables.push(table); return from(table) }
+  const repository = createH2ARepository(supabase)
+  assert.equal((await repository.getMapping('company-1', 'contact', 'p', '10')).albi_contact_id, '200')
+  assert.equal(await repository.getMapping('company-1', 'contact', 'p', '11'), null)
+  assert.deepEqual(tables, ['h2a_contact_mappings', 'h2a_contact_mappings'])
+  await assert.rejects(repository.getMapping('company-1', 'deal', 'p', '10'), TypeError)
+})
+
+// Minimal query builder over an array of h2a_conflicts rows, plus an events sink.
+function fakeConflictSupabase(rows, events) {
+  return {
+    async rpc() { throw Error('no rpc expected') },
+    from(table) {
+      const filters = []
+      let patch = null
+      const builder = {
+        select() { return builder },
+        update(values) { patch = values; return builder },
+        insert(values) { if (table === 'h2a_conflict_events') events.push(...[values].flat()); return Promise.resolve({ data: null, error: null }) },
+        eq(column, value) { filters.push(row => row[column] === value); return builder },
+        in(column, values) { filters.push(row => values.includes(row[column])); return builder },
+        not(column, op, value) { filters.push(row => row[column] !== value && row[column] !== undefined); return builder },
+        limit() { return builder },
+        maybeSingle() {
+          const matched = rows.filter(row => filters.every(filter => filter(row)))
+          return Promise.resolve({ data: matched[0] ? { ...matched[0] } : null, error: null })
+        },
+        then(resolve, reject) {
+          const matched = rows.filter(row => filters.every(filter => filter(row)))
+          if (patch) for (const row of matched) Object.assign(row, patch)
+          return Promise.resolve({ data: matched.map(row => ({ ...row })), error: null }).then(resolve, reject)
+        },
+      }
+      return builder
+    },
+  }
+}

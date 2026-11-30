@@ -466,3 +466,43 @@ test('the summary counts activities Albi refused, with its most common reasons',
   assert.equal(result.summary.refusedActivityReasons[0].reason, 'Notes are required')
   assert.equal(result.summary.refusedActivityReasons[1].reason.length, 200)
 })
+
+test('synced-through counts a type the sync checked with nothing new, and names a type that is held back', async () => {
+  const day = 86400000
+  const now = Date.now()
+  const iso = ms => new Date(ms).toISOString()
+  const make = rows => createOverviewRepository(fakeCursorSupabase(rows))
+  // Idle types (no new activity since Nov 23/25) were checked last night: synced through last night.
+  const idle = make([
+    { object_type: 'meetings', cursor_timestamp: iso(now - 7 * day), checked_through: iso(now - day / 4) },
+    { object_type: 'calls', cursor_timestamp: iso(now - 5 * day), checked_through: iso(now - day / 4) },
+    { object_type: 'emails', cursor_timestamp: iso(now - day / 3), checked_through: iso(now - day / 4) },
+  ])
+  assert.deepEqual(await idle.getSyncedThrough('company-1'), { at: iso(now - day / 4), objectType: 'meetings' })
+  // A type the run could not finish keeps its last delivered activity and is the one named.
+  const held = make([
+    { object_type: 'meetings', cursor_timestamp: iso(now - 7 * day), checked_through: iso(now - day / 4) },
+    { object_type: 'calls', cursor_timestamp: iso(now - 5 * day), checked_through: iso(now - 5 * day) },
+  ])
+  assert.deepEqual(await held.getSyncedThrough('company-1'), { at: iso(now - 5 * day), objectType: 'calls' })
+  // Before the column exists (or before any run records it), the cursor alone is used, as before.
+  const legacy = make([{ object_type: 'notes', cursor_timestamp: iso(now - 2 * day) }])
+  assert.deepEqual(await legacy.getSyncedThrough('company-1'), { at: iso(now - 2 * day), objectType: 'notes' })
+  assert.equal(await make([]).getSyncedThrough('company-1'), null)
+
+  const result = await getOverview({ repository: repository({ async getSyncedThrough() { return { at: iso(now - 5 * day), objectType: 'calls' } },
+    async getLastNightlyRun() { return null } }), companyId: 'company-1', limit: 25 })
+  assert.equal(result.summary.syncedThrough, iso(now - 5 * day))
+  assert.equal(result.summary.syncedThroughType, 'calls')
+})
+
+function fakeCursorSupabase(rows) {
+  return {
+    from(table) {
+      assert.equal(table, 'h2a_cursors')
+      const builder = { select() { return builder }, eq() { return builder },
+        then(resolve, reject) { return Promise.resolve({ data: rows.map(row => ({ ...row })), error: null }).then(resolve, reject) } }
+      return builder
+    },
+  }
+}

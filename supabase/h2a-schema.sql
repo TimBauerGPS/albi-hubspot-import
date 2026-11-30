@@ -105,6 +105,8 @@ create table public.h2a_cursors (
   object_type text not null check (object_type in ('meetings', 'calls', 'emails', 'communications', 'notes')),
   cursor_timestamp timestamptz not null,
   cursor_object_id text not null,
+  -- When a live run last read this type to the end with nothing held back.
+  checked_through timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (company_id, object_type)

@@ -1782,3 +1782,52 @@ test('a retried refusal that Albi refuses again is set aside again and its retry
   assert.ok(deps.conflicts.some(row => row.reason === 'albi_rejected_activity'))
   assert.deepEqual(requeued, [])
 })
+
+test('a record linked seconds before the run reaches it is seen as linked, even inside the 30-second re-read window', async () => {
+  const deps = exactAssociations(liveFixture({ albiOrganizations: [{ id: '100', name: 'Other name', organizationTypeIds: ['2'] }],
+    albiContacts: [{ id: '200', firstName: 'Someone', lastName: 'Else', organizationId: '100' }] }))
+  const options = (await deps.repository.getMappings('c1')).options
+  deps.clockMs = () => 1_000_000
+  // The run's copy of the links predates the reviewer's link; the record's own link row does not.
+  deps.repository.getMappings = async () => ({ contacts: [], organizations: [], options })
+  const lookups = []
+  deps.repository.getMapping = async (companyId, kind, portalId, hubspotId) => {
+    lookups.push([kind, hubspotId])
+    if (kind === 'contact' && hubspotId === '10') return { portal_id: portalId, hubspot_id: '10', albi_contact_id: '200', match_method: 'reviewed' }
+    if (kind === 'organization' && hubspotId === '20') return { portal_id: portalId, hubspot_id: '20', albi_organization_id: '100', match_method: 'reviewed' }
+    return null
+  }
+  await runCompanySync(deps, { companyId: 'c1', mode: 'live', trigger: 'conflict_resolution', timeBudgetMs: 13 * 60_000 })
+  assert.ok(lookups.some(([kind]) => kind === 'contact'))
+  assert.ok(!deps.conflicts.some(row => row.object_type === 'contacts' || row.object_type === 'companies'))
+  assert.equal(deps.liveReviews.length, 0)
+})
+
+test('a live run that finishes a type with nothing held back records that the type was checked through its end', async () => {
+  const deps = exactAssociations(liveFixture(existingAlbi()))
+  deps.now = () => new Date('2026-11-30T10:17:00.000Z')
+  const checked = []
+  deps.repository.saveCheckedThrough = async (_company, objectType, at) => { checked.push([objectType, at]) }
+  await runCompanySync(deps, { companyId: 'c1', mode: 'live', trigger: 'scheduled' })
+  assert.ok(deps.events.includes('create:activity'))
+  // Every type was read to the run's upper bound, including the idle ones.
+  assert.deepEqual(checked.map(([type]) => type).sort(), ['calls', 'communications', 'emails', 'meetings', 'notes'])
+  assert.ok(checked.every(([, at]) => at === '2026-11-30T10:17:00.001Z'))
+})
+
+test('a type whose activity could not be sent is not recorded as checked', async () => {
+  const deps = exactAssociations(liveFixture(existingAlbi()))
+  deps.albi.createActivity = async () => { throw Object.assign(Error('busy'), { category: 'rate_limited', retryable: true }) }
+  const checked = []
+  deps.repository.saveCheckedThrough = async (_company, objectType) => { checked.push(objectType) }
+  await runCompanySync(deps, { companyId: 'c1', mode: 'live', trigger: 'scheduled' })
+  assert.ok(!checked.includes('calls'))
+  assert.ok(checked.includes('meetings'))
+})
+
+test('a failed checked-through save never fails the run', async () => {
+  const deps = exactAssociations(liveFixture(existingAlbi()))
+  deps.repository.saveCheckedThrough = async () => { throw Error('column missing') }
+  const result = await runCompanySync(deps, { companyId: 'c1', mode: 'live', trigger: 'scheduled' })
+  assert.equal(result.status, 'completed')
+})
