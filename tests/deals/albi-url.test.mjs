@@ -42,7 +42,7 @@ test('backfill writes links in batches, skips deals with no saved link, and walk
 
   const result = await runAlbiUrlBackfill({ hsPost: hs.hsPost, lookupLinks, budgetMs: 60_000 })
 
-  assert.deepEqual(result, { after: '103', done: true, scanned: 103, updated: 102, noLink: 1, failed: 0, remaining: 0 })
+  assert.deepEqual(result, { after: '103', done: true, scanned: 103, updated: 102, noLink: 1, sharedLink: 0, failed: 0, remaining: 0 })
   const searches = hs.calls.filter(c => c.path.endsWith('/search'))
   assert.equal(searches.length, 2)
   assert.deepEqual(searches[1].body.filterGroups[0].filters.at(-1), { propertyName: 'hs_object_id', operator: 'GT', value: '100' })
@@ -58,7 +58,7 @@ test('backfill stops at its time budget and hands back a cursor', async () => {
   let clock = 0
   const result = await runAlbiUrlBackfill({
     hsPost: async (path, body) => { clock += 5000; return hs.hsPost(path, body) },
-    lookupLinks: async ids => new Map(ids.map(id => [id, LINK])),
+    lookupLinks: async ids => new Map(ids.map(id => [id, `${LINK}/${id}`])),
     budgetMs: 6000,
     now: () => clock,
   })
@@ -81,4 +81,51 @@ test('backfill waits and retries when HubSpot rate-limits', async () => {
   })
   assert.deepEqual(waits, [1000])
   assert.equal(result.done, true)
+})
+
+// The refusal HubSpot sent on the first live run, as hsPost reports it.
+const REAL_CONFLICT = 'HubSpot 400: ' + JSON.stringify({
+  status: 'error',
+  message: 'Property values were not valid: ' + JSON.stringify([{ isValid: false, message: 'Values for property "albi_url" must be unique. Given 2 updates with value "https://app.albiware.com/Project/2532247?tab=BasicInfo".', error: 'CONFLICTING_UNIQUE_VALUE', name: 'albi_url', propertyValue: 'https://app.albiware.com/Project/2532247?tab=BasicInfo' }]),
+  errors: [{ message: 'Values for property "albi_url" must be unique. Given 2 updates with value "https://app.albiware.com/Project/2532247?tab=BasicInfo".', code: 'CONFLICTING_UNIQUE_VALUE' }],
+  category: 'VALIDATION_ERROR',
+})
+
+test('a unique-value refusal is recognized and names the link', async () => {
+  const { isAlbiUrlConflict, conflictingAlbiUrls } = await import('../../shared/albiUrl.js')
+  assert.equal(isAlbiUrlConflict(new Error(REAL_CONFLICT)), true)
+  assert.equal(isAlbiUrlConflict(new Error('HubSpot 400: dealstage invalid')), false)
+  assert.deepEqual(conflictingAlbiUrls(new Error(REAL_CONFLICT)), ['https://app.albiware.com/Project/2532247?tab=BasicInfo'])
+})
+
+test('a deal write refused over its link is sent again without albi_url', async () => {
+  const { withoutAlbiUrlOnConflict } = await import('../../shared/albiUrl.js')
+  const sent = []
+  const result = await withoutAlbiUrlOnConflict({ dealname: 'A', albi_url: LINK }, async props => {
+    sent.push(props)
+    if (props.albi_url) throw new Error(REAL_CONFLICT)
+    return { id: '1' }
+  })
+  assert.deepEqual(result, { id: '1' })
+  assert.deepEqual(sent, [{ dealname: 'A', albi_url: LINK }, { dealname: 'A' }])
+  await assert.rejects(withoutAlbiUrlOnConflict({ dealname: 'A', albi_url: LINK }, async () => { throw new Error('HubSpot 500: down') }), /500/)
+})
+
+test('backfill gives a shared link to one deal per batch and skips links HubSpot says are taken', async () => {
+  const taken = 'https://app.albiware.com/Project/2532247?tab=BasicInfo'
+  const updates = []
+  const result = await runAlbiUrlBackfill({
+    hsPost: async (path, body) => {
+      if (path.endsWith('/search')) return { total: 4, results: deals(1, 4) }
+      updates.push(body.inputs.map(i => i.id))
+      if (body.inputs.some(i => i.properties.albi_url === taken)) throw new Error(REAL_CONFLICT)
+      return { results: body.inputs }
+    },
+    lookupLinks: async () => new Map([['JOB-1', `${LINK}/a`], ['JOB-2', `${LINK}/a`], ['JOB-3', taken], ['JOB-4', `${LINK}/b`]]),
+    budgetMs: 60_000,
+  })
+  assert.equal(result.updated, 2)
+  assert.equal(result.sharedLink, 2)
+  assert.equal(result.failed, 0)
+  assert.deepEqual(updates, [['1', '3', '4'], ['1', '4']])
 })

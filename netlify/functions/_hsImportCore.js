@@ -1,6 +1,6 @@
 import { processBatched, withRetry } from '../../src/lib/rateLimiter.js'
 import { hsDelete, hsGet, hsPatch, hsPost, hsPut } from './_getHubspotKey.js'
-import { addAlbiUrl, ALBI_URL_PROPERTY } from '../../shared/albiUrl.js'
+import { addAlbiUrl, ALBI_URL_PROPERTY, withoutAlbiUrlOnConflict } from '../../shared/albiUrl.js'
 
 const LAST_DEAL_REFERRED_PROPERTY = 'last_deal_referred'
 const LAST_DEAL_REFERRED_PROPERTY_BY_TYPE = {
@@ -149,13 +149,16 @@ function numericDiffers(cachedValue, incomingValue, missingFallback = 0) {
 }
 
 async function createDeal(properties, associations, apiKey) {
-  const payload = { properties }
-  if (associations?.length > 0) payload.associations = associations
-  return hsPost('/crm/v3/objects/deals', payload, apiKey)
+  return withoutAlbiUrlOnConflict(properties, props => {
+    const payload = { properties: props }
+    if (associations?.length > 0) payload.associations = associations
+    return hsPost('/crm/v3/objects/deals', payload, apiKey)
+  })
 }
 
 async function updateDeal(dealId, properties, apiKey) {
-  return hsPatch(`/crm/v3/objects/deals/${dealId}`, { properties }, apiKey)
+  return withoutAlbiUrlOnConflict(properties, props =>
+    hsPatch(`/crm/v3/objects/deals/${dealId}`, { properties: props }, apiKey))
 }
 
 function formatHubSpotDateValue(value = new Date()) {

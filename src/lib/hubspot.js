@@ -4,6 +4,8 @@
  * All functions include the Authorization header so Netlify can validate the user.
  */
 
+import { withoutAlbiUrlOnConflict } from '../../shared/albiUrl.js'
+
 const BASE = '/.netlify/functions'
 
 async function call(path, body, session) {
@@ -29,11 +31,11 @@ export async function searchDeal(projectId, session) {
 }
 
 export async function createDeal(properties, associations, session) {
-  return call('hs-deal-create', { properties, associations }, session)
+  return withoutAlbiUrlOnConflict(properties, props => call('hs-deal-create', { properties: props, associations }, session))
 }
 
 export async function updateDeal(dealId, properties, session) {
-  return call('hs-deal-update', { dealId, properties }, session)
+  return withoutAlbiUrlOnConflict(properties, props => call('hs-deal-update', { dealId, properties: props }, session))
 }
 
 export async function associateDeal(dealId, objectType, objectId, session) {

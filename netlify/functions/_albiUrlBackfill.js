@@ -7,9 +7,10 @@
 //
 // A call works until its time budget is spent and returns a cursor (the last
 // deal id seen); the page calls again with it until done. Deals without a
-// known link are skipped and counted, never retried in the same pass.
+// known link, or whose link another deal already holds (when albi_url
+// requires unique values), are skipped and counted.
 
-import { albiUrlFor, ALBI_URL_PROPERTY } from '../../shared/albiUrl.js'
+import { albiUrlFor, ALBI_URL_PROPERTY, conflictingAlbiUrls, isAlbiUrlConflict } from '../../shared/albiUrl.js'
 
 export const BACKFILL_PAGE_SIZE = 100
 
@@ -29,6 +30,47 @@ function searchBody(after) {
 
 function isRateLimited(err) {
   return /HubSpot 429/.test(err?.message || '')
+}
+
+// Writes a batch. When albi_url requires unique values, HubSpot refuses the
+// whole batch over a link another deal already has (or two in the batch
+// share); those deals are taken out and the rest are sent again.
+async function writeBatch(inputs, hsPost, sleep) {
+  let pending = inputs
+  let shared = 0
+  for (let attempt = 0; pending.length > 0 && attempt < 10; attempt++) {
+    try {
+      const result = await withRateLimitRetry(() => hsPost('/crm/v3/objects/deals/batch/update', { inputs: pending }), sleep)
+      const written = Array.isArray(result?.results) ? result.results.length : pending.length
+      return { written, shared, failed: pending.length - written }
+    } catch (err) {
+      if (!isAlbiUrlConflict(err)) throw err
+      const refused = new Set(conflictingAlbiUrls(err))
+      const kept = pending.filter(input => !refused.has(input.properties[ALBI_URL_PROPERTY]))
+      if (kept.length === pending.length) {
+        // The refusal named no link we sent: write one at a time instead.
+        return writeOneByOne(pending, hsPost, sleep, shared)
+      }
+      shared += pending.length - kept.length
+      pending = kept
+    }
+  }
+  if (pending.length > 0) return writeOneByOne(pending, hsPost, sleep, shared)
+  return { written: 0, shared, failed: 0 }
+}
+
+async function writeOneByOne(inputs, hsPost, sleep, shared) {
+  let written = 0
+  for (const input of inputs) {
+    try {
+      await withRateLimitRetry(() => hsPost('/crm/v3/objects/deals/batch/update', { inputs: [input] }), sleep)
+      written++
+    } catch (err) {
+      if (!isAlbiUrlConflict(err)) throw err
+      shared++
+    }
+  }
+  return { written, shared, failed: 0 }
 }
 
 async function withRateLimitRetry(fn, sleep, attempts = 4) {
@@ -63,6 +105,7 @@ export async function runAlbiUrlBackfill({
   let updated = 0
   let noLink = 0
   let failed = 0
+  let sharedLink = 0
   let remaining = null
   let done = false
 
@@ -85,17 +128,21 @@ export async function runAlbiUrlBackfill({
     const links = projectIds.length > 0 ? await lookupLinks(projectIds) : new Map()
 
     const inputs = []
+    const urlsInBatch = new Set()
     for (const deal of deals) {
       const url = albiUrlFor(links.get(deal.properties?.project_id))
-      if (url) inputs.push({ id: deal.id, properties: { [ALBI_URL_PROPERTY]: url } })
-      else noLink++
+      if (!url) { noLink++; continue }
+      // Two deals on one Albi project: the first in id order keeps the link.
+      if (urlsInBatch.has(url)) { sharedLink++; continue }
+      urlsInBatch.add(url)
+      inputs.push({ id: deal.id, properties: { [ALBI_URL_PROPERTY]: url } })
     }
 
     if (inputs.length > 0) {
-      const result = await withRateLimitRetry(() => hsPost('/crm/v3/objects/deals/batch/update', { inputs }), sleep)
-      const written = Array.isArray(result?.results) ? result.results.length : inputs.length
-      updated += written
-      failed += inputs.length - written
+      const result = await writeBatch(inputs, hsPost, sleep)
+      updated += result.written
+      sharedLink += result.shared
+      failed += result.failed
     }
 
     if (remaining !== null) remaining = Math.max(0, remaining - deals.length)
@@ -106,5 +153,5 @@ export async function runAlbiUrlBackfill({
     }
   }
 
-  return { after: cursor, done, scanned, updated, noLink, failed, remaining }
+  return { after: cursor, done, scanned, updated, noLink, sharedLink, failed, remaining }
 }

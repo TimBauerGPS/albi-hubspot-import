@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { backfillAlbiUrls } from '../lib/hubspot'
 
-const EMPTY = { scanned: 0, updated: 0, noLink: 0, failed: 0 }
+const EMPTY = { scanned: 0, updated: 0, noLink: 0, sharedLink: 0, failed: 0 }
 
 // Fills albi_url on deals that existed before the import started sending it.
 // New and updated deals get the link from the import itself.
@@ -30,6 +30,7 @@ export default function AlbiUrlBackfillCard({ session }) {
         sum.updated += step.updated
         sum.noLink += step.noLink
         sum.failed += step.failed
+        sum.sharedLink += step.sharedLink || 0
         after = step.after
         if (!mounted.current) return
         setTotals({ ...sum })
@@ -92,6 +93,7 @@ export default function AlbiUrlBackfillCard({ session }) {
             {totals.updated.toLocaleString()} deals linked
             {' · '}{totals.scanned.toLocaleString()} checked
             {totals.noLink > 0 && <> · {totals.noLink.toLocaleString()} without a saved Albi link</>}
+            {totals.sharedLink > 0 && <> · {totals.sharedLink.toLocaleString()} share a link with another deal</>}
             {totals.failed > 0 && <span className="text-red-600"> · {totals.failed.toLocaleString()} HubSpot refused</span>}
           </p>
           {state === 'done' && totals.noLink > 0 && (

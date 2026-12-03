@@ -23,3 +23,31 @@ export function addAlbiUrl(properties, link, accountHasProperty) {
   if (url) properties[ALBI_URL_PROPERTY] = url
   return properties
 }
+
+// HubSpot refuses albi_url when the property requires unique values and the
+// link is already on another deal (one Albi project can cover several jobs).
+export function isAlbiUrlConflict(err) {
+  const message = String(err?.message || err || '')
+  return message.includes(ALBI_URL_PROPERTY) && /CONFLICTING_UNIQUE_VALUE|must be unique|already has that value/i.test(message)
+}
+
+// Links named in a HubSpot unique-value refusal, so only those are dropped.
+export function conflictingAlbiUrls(err) {
+  const message = String(err?.message || err || '').replace(/\\+"/g, '"')
+  const urls = new Set()
+  for (const match of message.matchAll(/"propertyValue"\s*:\s*"([^"]+)"/g)) urls.add(match[1])
+  for (const match of message.matchAll(/value "(https?:\/\/[^"]+)"/g)) urls.add(match[1])
+  return [...urls]
+}
+
+// Runs a HubSpot write; if albi_url is refused as a repeated link, writes
+// again without it so the deal itself is never lost over its link.
+export async function withoutAlbiUrlOnConflict(properties, write) {
+  try {
+    return await write(properties)
+  } catch (err) {
+    if (!properties?.[ALBI_URL_PROPERTY] || !isAlbiUrlConflict(err)) throw err
+    const { [ALBI_URL_PROPERTY]: _dropped, ...rest } = properties
+    return write(rest)
+  }
+}
