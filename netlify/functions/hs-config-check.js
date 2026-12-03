@@ -125,6 +125,14 @@ export const handler = async (event) => {
   try {
     const { results } = await hsGet('/crm/v3/properties/deals', apiKey)
     const existingProps = results.map(p => p.name.toLowerCase())
+    // Optional: deals still import without it, they just carry no Albi link.
+    if (existingProps.includes('albi_url')) {
+      pass('albi_url', 'Albi URL Property', 'Deals will carry a link to their Albi project in albi_url.')
+    } else {
+      warn('albi_url', 'Albi URL Property',
+        'Optional: create a URL deal property named albi_url to store the link to each Albi project. ' +
+        'Imports run without it.')
+    }
     const missingProps = REQUIRED_DEAL_PROPERTIES.filter(p => !existingProps.includes(p))
 
     if (missingProps.length === 0) {

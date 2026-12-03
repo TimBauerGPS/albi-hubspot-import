@@ -59,6 +59,11 @@ export async function createCompany(name, session) {
   return call('hs-company-create', { name }, session)
 }
 
+// One step of filling albi_url on existing deals. Pass the previous step's `after`.
+export async function backfillAlbiUrls(after, session) {
+  return call('hs-albi-url-backfill', { after: after || null }, session)
+}
+
 export async function fetchPipelinesAndOwners(session) {
   return call('hs-meta', {}, session)
 }

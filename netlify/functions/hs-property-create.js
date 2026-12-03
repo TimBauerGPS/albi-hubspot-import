@@ -43,6 +43,14 @@ const REQUIRED_PROPERTIES = [
     groupName: 'dealinformation',
     description: 'Date of referral from Albi.',
   },
+  {
+    name: 'albi_url',
+    label: 'Albi URL',
+    type: 'string',
+    fieldType: 'url',
+    groupName: 'dealinformation',
+    description: 'Link to the project in Albi.',
+  },
 ]
 
 export const handler = async (event) => {

@@ -5,6 +5,7 @@ import ApiKeySetup from '../components/ApiKeySetup'
 import ConfigChecker from '../components/ConfigChecker'
 import UserSettings from '../components/UserSettings'
 import SetupGuide from '../components/SetupGuide'
+import AlbiUrlBackfillCard from '../components/AlbiUrlBackfillCard'
 import AppShell from '../components/AppShell'
 
 const TABS = ['Setup', 'Settings']
@@ -147,6 +148,8 @@ export default function Configuration({ session, isAdmin, companyName: companyNa
               hasApiKey={hasApiKey}
               onStatusChange={handleConfigValid}
             />
+
+            {isValid && <AlbiUrlBackfillCard session={session} />}
 
             {/* Sync has moved to the Import page */}
             {isValid && (

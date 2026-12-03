@@ -13,6 +13,7 @@ import {
   fetchPipelinesAndOwners,
 } from '../lib/hubspot'
 import { processBatched, withRetry } from '../lib/rateLimiter'
+import { addAlbiUrl } from '../../shared/albiUrl.js'
 import CSVUploader from '../components/CSVUploader'
 import ImportProgress from '../components/ImportProgress'
 import AppShell from '../components/AppShell'
@@ -424,8 +425,11 @@ export default function Import({ session, isAdmin, companyName, companyId }) {
     let stagesByPipeline = {}
     let ownerNameToId = {}
     let stageLabelById = {}
+    let hasAlbiUrlProperty = false
     try {
-      const { pipelines, owners } = await fetchPipelinesAndOwners(session)
+      const meta = await fetchPipelinesAndOwners(session)
+      const { pipelines, owners } = meta
+      hasAlbiUrlProperty = Boolean(meta.hasAlbiUrlProperty)
       for (const p of pipelines) {
         const pKey = p.label.toLowerCase().trim()
         pipelineLabelToId[pKey] = p.id
@@ -573,6 +577,7 @@ export default function Import({ session, isAdmin, companyName, companyId }) {
           amount: String(row.estimatedRevenue),
           accrual_revenue: String(row.accrualRevenue),
         }
+        addAlbiUrl(properties, row.projectLink, hasAlbiUrlProperty)
 
         const pKey = (row.pipeline || '').toLowerCase().trim()
         const sKey = (row.status  || '').toLowerCase().trim()

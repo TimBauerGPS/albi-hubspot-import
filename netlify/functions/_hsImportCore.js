@@ -1,5 +1,6 @@
 import { processBatched, withRetry } from '../../src/lib/rateLimiter.js'
 import { hsDelete, hsGet, hsPatch, hsPost, hsPut } from './_getHubspotKey.js'
+import { addAlbiUrl, ALBI_URL_PROPERTY } from '../../shared/albiUrl.js'
 
 const LAST_DEAL_REFERRED_PROPERTY = 'last_deal_referred'
 const LAST_DEAL_REFERRED_PROPERTY_BY_TYPE = {
@@ -351,9 +352,10 @@ async function searchLiveCompanyByName(name, apiKey) {
 }
 
 async function fetchPipelinesAndOwners(apiKey) {
-  const [pipelinesRes, ownersRes] = await Promise.allSettled([
+  const [pipelinesRes, ownersRes, albiUrlRes] = await Promise.allSettled([
     hsGet('/crm/v3/pipelines/deals', apiKey),
     hsGet('/crm/v3/owners/', apiKey),
+    hsGet(`/crm/v3/properties/deals/${ALBI_URL_PROPERTY}`, apiKey),
   ])
 
   const pipelines = pipelinesRes.status === 'fulfilled'
@@ -372,7 +374,10 @@ async function fetchPipelinesAndOwners(apiKey) {
       }))
     : []
 
-  return { pipelines, owners }
+  // Accounts without the albi_url property still import; the link is just not sent.
+  const hasAlbiUrlProperty = albiUrlRes.status === 'fulfilled'
+
+  return { pipelines, owners, hasAlbiUrlProperty }
 }
 
 async function fetchAllCacheRows(supabase, userId, table, columns) {
@@ -461,9 +466,12 @@ export async function runImportRows({
     let stagesByPipeline = {}
     let ownerNameToId = {}
     let stageLabelById = {}
+    let hasAlbiUrlProperty = false
 
     try {
-      const { pipelines, owners } = await fetchPipelinesAndOwners(apiKey)
+      const meta = await fetchPipelinesAndOwners(apiKey)
+      const { pipelines, owners } = meta
+      hasAlbiUrlProperty = meta.hasAlbiUrlProperty
       for (const p of pipelines) {
         const pKey = p.label.toLowerCase().trim()
         pipelineLabelToId[pKey] = p.id
@@ -554,6 +562,7 @@ export async function runImportRows({
           amount: String(row.estimatedRevenue),
           accrual_revenue: String(row.accrualRevenue),
         }
+        addAlbiUrl(properties, row.projectLink, hasAlbiUrlProperty)
 
         const pKey = (row.pipeline || '').toLowerCase().trim()
         const sKey = (row.status || '').toLowerCase().trim()

@@ -6,6 +6,7 @@
  */
 
 import { getHubspotKey, jsonResponse, hsGet } from './_getHubspotKey.js'
+import { ALBI_URL_PROPERTY } from '../../shared/albiUrl.js'
 
 export const handler = async (event) => {
   if (event.httpMethod !== 'POST') {
@@ -21,9 +22,10 @@ export const handler = async (event) => {
 
   const { hubspot_api_key: apiKey } = config
 
-  const [pipelinesRes, ownersRes] = await Promise.allSettled([
+  const [pipelinesRes, ownersRes, albiUrlRes] = await Promise.allSettled([
     hsGet('/crm/v3/pipelines/deals', apiKey),
     hsGet('/crm/v3/owners/', apiKey),
+    hsGet(`/crm/v3/properties/deals/${ALBI_URL_PROPERTY}`, apiKey),
   ])
 
   const pipelines = pipelinesRes.status === 'fulfilled'
@@ -42,5 +44,8 @@ export const handler = async (event) => {
       }))
     : []
 
-  return jsonResponse(200, { pipelines, owners })
+  // Lets the in-browser import send albi_url only when the account has the property.
+  const hasAlbiUrlProperty = albiUrlRes.status === 'fulfilled'
+
+  return jsonResponse(200, { pipelines, owners, hasAlbiUrlProperty })
 }
