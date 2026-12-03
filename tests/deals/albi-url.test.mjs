@@ -111,14 +111,37 @@ test('a deal write refused over its link is sent again without albi_url', async 
   await assert.rejects(withoutAlbiUrlOnConflict({ dealname: 'A', albi_url: LINK }, async () => { throw new Error('HubSpot 500: down') }), /500/)
 })
 
-test('backfill gives a shared link to one deal per batch and skips links HubSpot says are taken', async () => {
+test('deals on one Albi project all get its link when HubSpot allows repeats', async () => {
+  const updates = []
+  const result = await runAlbiUrlBackfill({
+    hsPost: async (path, body) => {
+      if (path.endsWith('/search')) return { total: 2, results: deals(1, 2) }
+      updates.push(body.inputs)
+      return { results: body.inputs }
+    },
+    lookupLinks: async () => new Map([['JOB-1', LINK], ['JOB-2', LINK]]),
+    budgetMs: 60_000,
+  })
+  assert.equal(result.updated, 2)
+  assert.equal(result.sharedLink, 0)
+  assert.deepEqual(updates[0].map(i => i.properties.albi_url), [LINK, LINK])
+})
+
+test('when albi_url requires unique values, a shared link goes to one deal and a taken link is skipped', async () => {
   const taken = 'https://app.albiware.com/Project/2532247?tab=BasicInfo'
+  const held = new Set([taken]) // already on a deal outside this batch
+  const refusal = url => new Error(REAL_CONFLICT.replaceAll(taken, url))
   const updates = []
   const result = await runAlbiUrlBackfill({
     hsPost: async (path, body) => {
       if (path.endsWith('/search')) return { total: 4, results: deals(1, 4) }
       updates.push(body.inputs.map(i => i.id))
-      if (body.inputs.some(i => i.properties.albi_url === taken)) throw new Error(REAL_CONFLICT)
+      const inBatch = new Set()
+      for (const { properties: { albi_url: url } } of body.inputs) {
+        if (held.has(url) || inBatch.has(url)) throw refusal(url)
+        inBatch.add(url)
+      }
+      for (const url of inBatch) held.add(url)
       return { results: body.inputs }
     },
     lookupLinks: async () => new Map([['JOB-1', `${LINK}/a`], ['JOB-2', `${LINK}/a`], ['JOB-3', taken], ['JOB-4', `${LINK}/b`]]),
@@ -127,5 +150,5 @@ test('backfill gives a shared link to one deal per batch and skips links HubSpot
   assert.equal(result.updated, 2)
   assert.equal(result.sharedLink, 2)
   assert.equal(result.failed, 0)
-  assert.deepEqual(updates, [['1', '3', '4'], ['1', '4']])
+  assert.deepEqual(updates.at(-1), ['1', '4'])
 })

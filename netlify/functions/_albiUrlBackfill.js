@@ -7,8 +7,8 @@
 //
 // A call works until its time budget is spent and returns a cursor (the last
 // deal id seen); the page calls again with it until done. Deals without a
-// known link, or whose link another deal already holds (when albi_url
-// requires unique values), are skipped and counted.
+// known link are skipped and counted. Deals on one Albi project all get its
+// link, unless albi_url is set to require unique values in HubSpot.
 
 import { albiUrlFor, ALBI_URL_PROPERTY, conflictingAlbiUrls, isAlbiUrlConflict } from '../../shared/albiUrl.js'
 
@@ -32,12 +32,14 @@ function isRateLimited(err) {
   return /HubSpot 429/.test(err?.message || '')
 }
 
-// Writes a batch. When albi_url requires unique values, HubSpot refuses the
-// whole batch over a link another deal already has (or two in the batch
-// share); those deals are taken out and the rest are sent again.
+// Writes a batch. Deals on one Albi project share a link; that is fine unless
+// albi_url is set to require unique values. Then HubSpot refuses the whole
+// batch: a link refused once keeps only its first deal, a link refused again
+// is held by another deal and is dropped, and the rest are sent again.
 async function writeBatch(inputs, hsPost, sleep) {
   let pending = inputs
   let shared = 0
+  const refusedOnce = new Set()
   for (let attempt = 0; pending.length > 0 && attempt < 10; attempt++) {
     try {
       const result = await withRateLimitRetry(() => hsPost('/crm/v3/objects/deals/batch/update', { inputs: pending }), sleep)
@@ -46,9 +48,17 @@ async function writeBatch(inputs, hsPost, sleep) {
     } catch (err) {
       if (!isAlbiUrlConflict(err)) throw err
       const refused = new Set(conflictingAlbiUrls(err))
-      const kept = pending.filter(input => !refused.has(input.properties[ALBI_URL_PROPERTY]))
-      if (kept.length === pending.length) {
-        // The refusal named no link we sent: write one at a time instead.
+      const seen = new Set()
+      const kept = pending.filter(input => {
+        const url = input.properties[ALBI_URL_PROPERTY]
+        if (!refused.has(url)) return true
+        if (refusedOnce.has(url) || seen.has(url)) return false
+        seen.add(url)
+        return true
+      })
+      for (const url of refused) refusedOnce.add(url)
+      if (refused.size === 0) {
+        // The refusal named no link: write one at a time instead.
         return writeOneByOne(pending, hsPost, sleep, shared)
       }
       shared += pending.length - kept.length
@@ -128,13 +138,9 @@ export async function runAlbiUrlBackfill({
     const links = projectIds.length > 0 ? await lookupLinks(projectIds) : new Map()
 
     const inputs = []
-    const urlsInBatch = new Set()
     for (const deal of deals) {
       const url = albiUrlFor(links.get(deal.properties?.project_id))
       if (!url) { noLink++; continue }
-      // Two deals on one Albi project: the first in id order keeps the link.
-      if (urlsInBatch.has(url)) { sharedLink++; continue }
-      urlsInBatch.add(url)
       inputs.push({ id: deal.id, properties: { [ALBI_URL_PROPERTY]: url } })
     }
 
